@@ -1,0 +1,12 @@
+{
+  "name": "tg-kick-service",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "session": "node gen_session.js"
+  },
+  "dependencies": {
+    "telegram": "^2.26.0"
+  }
+}
