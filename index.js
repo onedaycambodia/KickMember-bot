@@ -110,7 +110,7 @@ async function start() {
                 })));
             }
             log('kicked', tag);
-            if (NOTIFY) client.sendMessage(NOTIFY, { message: `🚫 Kicked ${userId} from ${CH1_ID} (member of ${CH2_ID})` }).catch(() => {});
+            if (NOTIFY) client.sendMessage(NOTIFY, { message: `🚫 Kicked ${userId} from ${CH1_ID} (also in ${CH2_ID})` }).catch(() => {});
         }
 
         async function isMember(channel, user) {
@@ -126,19 +126,30 @@ async function start() {
         }
 
         // ---------- 1) full scan: every current member of channel 2 (old + new) ----------
-        // Lists a channel page by page (200 per request). iterParticipants({aggressive}) only searches a-z, so Khmer/emoji names were missed.
-        async function listAll(channel) {
+        // Telegram shows only about 200 members per query in a broadcast channel,
+        // so after the "recent" list we also search by first letters/digits and merge the results.
+        const LETTERS = [...'abcdefghijklmnopqrstuvwxyz0123456789'];
+        const KHMER = [...'កខគឃងចឆជឈញដឋឌឍណតថទធនបផពភមយរលវសហឡអ'];
+        async function listAll(channel, total, recentOnly) {
             const map = new Map();
-            let offset = 0;
-            for (;;) {
-                const res = await flood(() => client.invoke(new Api.channels.GetParticipants({
-                    channel, filter: new Api.ChannelParticipantsRecent(), offset, limit: 200, hash: 0
-                })));
-                const n = (res.participants || []).length;
-                if (!n) break;
-                const members = new Set(res.participants.map(p => String(p.userId)));
-                for (const u of (res.users || [])) if (members.has(String(u.id))) map.set(String(u.id), u);
-                offset += n;
+            async function query(filter) { // returns how many members this query gave
+                let offset = 0;
+                for (;;) {
+                    const res = await flood(() => client.invoke(new Api.channels.GetParticipants({ channel, filter, offset, limit: 200, hash: 0 })));
+                    const parts = res.participants || [];
+                    if (!parts.length) return offset;
+                    const members = new Set(parts.map(p => String(p.userId)));
+                    for (const u of (res.users || [])) if (members.has(String(u.id))) map.set(String(u.id), u);
+                    offset += parts.length;
+                    await sleep(300);
+                }
+            }
+            await query(new Api.ChannelParticipantsRecent());
+            const queue = recentOnly ? [] : [...LETTERS, ...KHMER];
+            while (queue.length && !(total && map.size >= total)) {
+                const q = queue.shift();
+                const n = await query(new Api.ChannelParticipantsSearch({ q }));
+                if (n >= 200 && q.length < 2) queue.push(...LETTERS.map(c => q + c)); // result was cut off: search deeper
                 await sleep(300);
             }
             return map;
@@ -155,25 +166,24 @@ async function start() {
             scanning = true;
             try {
                 const keep = new Set([...PROTECTED, ...(await adminIds(ch1))]);
-                const m1 = await listAll(ch1);
-                const m2 = await listAll(ch2);
                 const [t1, t2] = [await totalOf(ch1), await totalOf(ch2)];
+                // if the IF_IN list is complete, each of them is checked directly: no need to search the big channel
+                const m2 = await listAll(ch2, t2);
+                const m1 = await listAll(ch1, t1, t2 > 0 && m2.size >= t2);
                 log(`listed channel1=${m1.size}/${t1 || '?'} channel2=${m2.size}/${t2 || '?'}`);
-                const complete2 = t2 > 0 && m2.size >= t2 * 0.99;
-                if (!complete2) log('WARNING: channel 2 list is incomplete -> every channel-1 member not in the list is checked one by one (slower)');
+                const complete1 = t1 > 0 && m1.size >= t1, complete2 = t2 > 0 && m2.size >= t2;
+                // check everybody found in EITHER channel against the other one
+                const everyone = new Map([...m1, ...m2]);
                 let kicked = 0, checkedOne = 0;
-                for (const [id, u1] of m1) {
-                    if (u1.bot || u1.deleted || keep.has(id)) continue;
-                    let in2 = m2.has(id);
-                    if (!in2 && !complete2) { // verify directly in channel 2
-                        checkedOne++;
-                        try {
-                            in2 = await isMember(ch2, inputUserOf(u1) || await client.getInputEntity(Number(id)));
-                        } catch (e) { log('check failed', id, e.errorMessage || e.message); }
-                        await sleep(250);
-                    }
-                    if (!in2) continue;
-                    try { await kick(id, 'member of channel 2', inputUserOf(u1)); kicked++; }
+                for (const [id, u] of everyone) {
+                    if (u.bot || u.deleted || keep.has(id)) continue;
+                    let in1 = m1.has(id), in2 = m2.has(id);
+                    try {
+                        if (!in1 && !complete1) { checkedOne++; in1 = await isMember(ch1, inputUserOf(u)); await sleep(250); }
+                        if (in1 && !in2 && !complete2) { checkedOne++; in2 = await isMember(ch2, inputUserOf(u)); await sleep(250); }
+                    } catch (e) { log('check failed', id, e.errorMessage || e.message); continue; }
+                    if (!in1 || !in2) continue;
+                    try { await kick(id, 'in both channels', inputUserOf(u)); kicked++; }
                     catch (e) { log('kick failed', id, e.errorMessage || e.message); }
                     await sleep(1500); // be gentle with Telegram
                 }
@@ -197,7 +207,7 @@ async function start() {
         const seen = new Set(); // channel:user:joinDate, so somebody who joins again is checked again
         let fastBusy = false;
         async function fastPoll() {
-            if (fastBusy || scanning) return;
+            if (fastBusy) return; // keeps running during a long full scan
             fastBusy = true;
             try {
                 for (const [channel, name] of [[ch1, 'channel 1'], [ch2, 'channel 2']]) {
